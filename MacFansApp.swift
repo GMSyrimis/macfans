@@ -1,0 +1,413 @@
+import AppKit
+import IOKit
+
+// ============================================================
+// SMC Interface (embedded for direct reads without spawning)
+// ============================================================
+
+private let SMC_CMD_READ_BYTES: UInt8 = 5
+private let SMC_CMD_READ_KEYINFO: UInt8 = 9
+private let KERNEL_INDEX_SMC: UInt32 = 2
+
+struct SMCKeyData {
+    var key: UInt32 = 0
+    var versMajor: UInt8 = 0; var versMinor: UInt8 = 0
+    var versBuild: UInt8 = 0; var versReserved: UInt8 = 0
+    var versRelease: UInt16 = 0; var _pad0: UInt16 = 0
+    var pLimitVersion: UInt16 = 0; var pLimitLength: UInt16 = 0
+    var cpuPLimit: UInt32 = 0; var gpuPLimit: UInt32 = 0; var memPLimit: UInt32 = 0
+    var dataSize: UInt32 = 0; var dataType: UInt32 = 0; var dataAttributes: UInt8 = 0
+    var _pad1: UInt8 = 0; var _pad2: UInt8 = 0; var _pad3: UInt8 = 0
+    var result: UInt8 = 0; var status: UInt8 = 0; var data8: UInt8 = 0; var _pad4: UInt8 = 0
+    var data32: UInt32 = 0
+    var bytes: (UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,
+                UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,
+                UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,
+                UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8,UInt8)
+              = (0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)
+}
+
+private func readByte(from d: SMCKeyData, at i: Int) -> UInt8 {
+    withUnsafePointer(to: d.bytes) { UnsafeRawPointer($0).load(fromByteOffset: i, as: UInt8.self) }
+}
+
+private func fourCC(_ s: String) -> UInt32 {
+    var v: UInt32 = 0; for c in s.utf8.prefix(4) { v = (v << 8) | UInt32(c) }; return v
+}
+
+final class SMC {
+    private let conn: io_connect_t
+    init() throws {
+        assert(MemoryLayout<SMCKeyData>.stride == 80)
+        var service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSMCKeysEndpoint"))
+        if service == 0 { service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSMC")) }
+        guard service != 0 else { throw NSError(domain: "SMC", code: 1, userInfo: [NSLocalizedDescriptionKey: "SMC not found"]) }
+        var c: io_connect_t = 0
+        let r = IOServiceOpen(service, mach_task_self_, 0, &c)
+        IOObjectRelease(service)
+        guard r == kIOReturnSuccess else { throw NSError(domain: "SMC", code: 2, userInfo: [NSLocalizedDescriptionKey: "SMC open failed"]) }
+        conn = c
+    }
+    deinit { IOServiceClose(conn) }
+
+    func read(_ key: String) throws -> SMCKeyData {
+        var inp = SMCKeyData(), out = SMCKeyData()
+        inp.key = fourCC(key); inp.data8 = SMC_CMD_READ_KEYINFO
+        try call(&inp, &out)
+        let savedType = out.dataType, savedSize = out.dataSize
+        inp.dataSize = out.dataSize; inp.dataType = out.dataType
+        inp.dataAttributes = out.dataAttributes; inp.data8 = SMC_CMD_READ_BYTES
+        try call(&inp, &out)
+        out.dataType = savedType; out.dataSize = savedSize
+        return out
+    }
+
+    private func call(_ inp: inout SMCKeyData, _ out: inout SMCKeyData) throws {
+        var sz = MemoryLayout<SMCKeyData>.stride
+        let r = IOConnectCallStructMethod(conn, KERNEL_INDEX_SMC, &inp, sz, &out, &sz)
+        guard r == kIOReturnSuccess else {
+            throw NSError(domain: "SMC", code: Int(r))
+        }
+    }
+}
+
+private func decodeValue(_ d: SMCKeyData) -> Double? {
+    switch d.dataType {
+    case fourCC("flt "):
+        return withUnsafePointer(to: d.bytes) { Double(UnsafeRawPointer($0).load(as: Float32.self)) }
+    case fourCC("fpe2"):
+        let raw = (UInt16(readByte(from: d, at: 0)) << 8) | UInt16(readByte(from: d, at: 1))
+        return Double(raw) / 4.0
+    case fourCC("sp78"):
+        let raw = Int16(bitPattern: (UInt16(readByte(from: d, at: 0)) << 8) | UInt16(readByte(from: d, at: 1)))
+        return Double(raw) / 256.0
+    default:
+        return nil
+    }
+}
+
+private func smcFloat(_ smc: SMC, _ key: String) -> Double? {
+    guard let d = try? smc.read(key) else { return nil }
+    return decodeValue(d)
+}
+
+private func smcTemp(_ smc: SMC, _ key: String) -> Double? {
+    guard let v = smcFloat(smc, key), v > 5, v < 130 else { return nil }
+    return v
+}
+
+struct FanReading {
+    let index: Int, actual: Double, minimum: Double, maximum: Double, target: Double, forced: Bool
+}
+
+private func readFan(_ smc: SMC, _ i: Int) -> FanReading? {
+    guard let actual = smcFloat(smc, "F\(i)Ac"),
+          let mn = smcFloat(smc, "F\(i)Mn"),
+          let mx = smcFloat(smc, "F\(i)Mx"),
+          let tg = smcFloat(smc, "F\(i)Tg") else { return nil }
+    let mode = (try? smc.read("F\(i)Md")).map { readByte(from: $0, at: 0) } ?? 0
+    return FanReading(index: i, actual: actual, minimum: mn, maximum: mx, target: tg, forced: mode == 1)
+}
+
+private func readFanCount(_ smc: SMC) -> Int {
+    (try? smc.read("FNum")).map { Int(readByte(from: $0, at: 0)) } ?? 0
+}
+
+// ============================================================
+// Menu Bar App
+// ============================================================
+
+class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var smc: SMC?
+    private var refreshTimer: Timer?
+
+    private var tempItems: [(key: String, label: String, item: NSMenuItem)] = []
+    private var fanItems: [NSMenuItem] = []
+    private var modeItems: [NSMenuItem] = []
+    private var customItem: NSMenuItem!
+    private var currentTag = 0 // 0 = auto, >0 = rpm, -1 = max
+    private var fanMax: Double = 6800
+
+    private var displayRPM: Double = 0
+
+    private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private let monoSmall = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        smc = try? SMC()
+
+        if let smc = smc, let f = readFan(smc, 0) {
+            fanMax = f.maximum
+        }
+
+        setupStatusItem()
+        buildMenu()
+
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+        refresh()
+    }
+
+    // MARK: - Status Item
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = statusItem.button else { return }
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        guard let fanImage = NSImage(systemSymbolName: "fan.fill", accessibilityDescription: "MacFans")?
+            .withSymbolConfiguration(cfg) else { return }
+        fanImage.isTemplate = true
+
+        button.font = monoSmall
+
+        let spacer = NSImage(size: NSSize(width: 9, height: fanImage.size.height))
+        button.image = spacer
+        button.imagePosition = .imageRight
+        button.imageHugsTitle = true
+
+        let container = NSView()
+        container.wantsLayer = true
+        container.translatesAutoresizingMaskIntoConstraints = false
+        button.addSubview(container)
+        NSLayoutConstraint.activate([
+            container.widthAnchor.constraint(equalToConstant: fanImage.size.width),
+            container.heightAnchor.constraint(equalToConstant: fanImage.size.height),
+            container.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+            container.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -2),
+        ])
+
+        let tinted = NSImage(size: fanImage.size, flipped: false) { rect in
+            fanImage.draw(in: rect)
+            NSColor.white.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        let fanLayer = CALayer()
+        fanLayer.contents = tinted.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        fanLayer.bounds = CGRect(origin: .zero, size: fanImage.size)
+        fanLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        fanLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        fanLayer.position = CGPoint(x: fanImage.size.width / 2, y: fanImage.size.height / 2)
+        container.layer?.addSublayer(fanLayer)
+
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0
+        spin.toValue = 2 * Double.pi
+        spin.duration = 3.0
+        spin.repeatCount = .infinity
+        spin.isRemovedOnCompletion = false
+        fanLayer.add(spin, forKey: "spin")
+    }
+
+    // MARK: - Menu
+
+    private func buildMenu() {
+        let menu = NSMenu()
+
+        // Detect which temperature keys work
+        let sensorSets: [[(String, String)]] = [
+            [("Tp1C", "CPU"), ("Tg0f", "GPU"), ("Th0P", "SoC")],
+            [("TC0P", "CPU"), ("TG0D", "GPU")],
+        ]
+        var sensors: [(String, String)] = []
+        if let smc = smc {
+            for set in sensorSets {
+                let working = set.filter { smcTemp(smc, $0.0) != nil }
+                if !working.isEmpty { sensors = working; break }
+            }
+        }
+
+        for (key, label) in sensors {
+            let item = NSMenuItem()
+            item.attributedTitle = styledInfo("\(pad(label, 6)) --\u{00B0}C")
+            item.isEnabled = false
+            menu.addItem(item)
+            tempItems.append((key, label, item))
+        }
+
+        if !sensors.isEmpty { menu.addItem(.separator()) }
+
+        if let smc = smc {
+            for i in 0..<readFanCount(smc) {
+                let item = NSMenuItem()
+                item.attributedTitle = styledInfo("Fan \(i)  ---- RPM")
+                item.isEnabled = false
+                menu.addItem(item)
+                fanItems.append(item)
+            }
+        }
+        menu.addItem(.separator())
+
+        // Mode selector
+        addMode(menu, "Automatic", #selector(setAuto), tag: 0, state: .on)
+        addMode(menu, "3000 RPM", #selector(setPreset(_:)), tag: 3000)
+        addMode(menu, "4000 RPM", #selector(setPreset(_:)), tag: 4000)
+        addMode(menu, "5000 RPM", #selector(setPreset(_:)), tag: 5000)
+        addMode(menu, "Maximum",  #selector(setMax), tag: -1)
+
+        customItem = NSMenuItem(title: "Custom\u{2026}", action: #selector(setCustom), keyEquivalent: "")
+        customItem.target = self; customItem.tag = -2
+        menu.addItem(customItem)
+        modeItems.append(customItem)
+
+        menu.addItem(.separator())
+        let quit = NSMenuItem(title: "Quit MacFans", action: #selector(quitApp), keyEquivalent: "q")
+        quit.target = self
+        menu.addItem(quit)
+
+        statusItem.menu = menu
+    }
+
+    private func addMode(_ menu: NSMenu, _ title: String, _ action: Selector, tag: Int, state: NSControl.StateValue = .off) {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self; item.tag = tag; item.state = state
+        menu.addItem(item)
+        modeItems.append(item)
+    }
+
+    // MARK: - Refresh
+
+    private func refresh() {
+        guard let smc = smc else { return }
+
+        for entry in tempItems {
+            if let t = smcTemp(smc, entry.key) {
+                entry.item.attributedTitle = styledInfo(
+                    "\(pad(entry.label, 6)) \(String(format: "%2.0f", t))\u{00B0}C")
+            }
+        }
+
+        // Menu bar temperature (first sensor, usually CPU)
+        if let first = tempItems.first, let t = smcTemp(smc, first.key) {
+            statusItem.button?.title = "\(String(format: "%.0f", t))\u{00B0}"
+        }
+
+        var totalRPM = 0.0
+        var fanN = 0
+        for (i, item) in fanItems.enumerated() {
+            if let f = readFan(smc, i) {
+                let mode = f.forced ? "forced" : "auto"
+                item.attributedTitle = styledInfo(
+                    "Fan \(i)  \(String(format: "%4.0f", f.actual)) RPM  \(mode)")
+                totalRPM += f.actual
+                fanN += 1
+            }
+        }
+        displayRPM = fanN > 0 ? totalRPM / Double(fanN) : 0
+    }
+
+    // MARK: - Actions
+
+    @objc private func setAuto() {
+        runFanCommand(["auto"])
+        selectMode(0)
+        customItem.title = "Custom\u{2026}"
+    }
+
+    @objc private func setPreset(_ sender: NSMenuItem) {
+        runFanCommand(["set", "\(sender.tag)"])
+        selectMode(sender.tag)
+        customItem.title = "Custom\u{2026}"
+    }
+
+    @objc private func setMax() {
+        runFanCommand(["max"])
+        selectMode(-1)
+        customItem.title = "Custom\u{2026}"
+    }
+
+    @objc private func setCustom() {
+        NSApp.activate(ignoringOtherApps: true)
+
+        let alert = NSAlert()
+        alert.messageText = "Set Fan Speed"
+        alert.informativeText = "Enter RPM (range: \(String(format: "%.0f", fanItems.isEmpty ? 1200 : 1200))\u{2013}\(String(format: "%.0f", fanMax)))"
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        field.placeholderString = "e.g. 4000"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Set")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+
+        guard alert.runModal() == .alertFirstButtonReturn,
+              let rpm = Int(field.stringValue), rpm > 0 else { return }
+
+        runFanCommand(["set", "\(rpm)"])
+        selectMode(-2)
+        customItem.title = "Custom (\(rpm) RPM)"
+    }
+
+    @objc private func quitApp() {
+        if currentTag != 0 {
+            runFanCommand(["auto"], silent: true)
+        }
+        NSApp.terminate(nil)
+    }
+
+    // MARK: - Helpers
+
+    private func selectMode(_ tag: Int) {
+        currentTag = tag
+        for item in modeItems {
+            item.state = (item.tag == tag) ? .on : .off
+        }
+    }
+
+    private func runFanCommand(_ args: [String], silent: Bool = false) {
+        let cli = cliPath()
+        let escaped = cli.replacingOccurrences(of: "\\", with: "\\\\\\\\")
+                        .replacingOccurrences(of: "\"", with: "\\\\\"")
+        let argStr = args.joined(separator: " ")
+
+        let source: String
+        if silent {
+            source = "try\ndo shell script \"\\\"\(escaped)\\\" \(argStr)\" with administrator privileges\nend try"
+        } else {
+            source = "do shell script \"\\\"\(escaped)\\\" \(argStr)\" with administrator privileges"
+        }
+
+        var err: NSDictionary?
+        NSAppleScript(source: source)?.executeAndReturnError(&err)
+
+        if !silent, let err = err {
+            let msg = err[NSAppleScript.errorMessage] as? String ?? "Unknown error"
+            if msg.contains("canceled") || msg.contains("cancelled") { return }
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "Fan Control Error"
+            a.informativeText = msg
+            a.alertStyle = .warning
+            a.runModal()
+        }
+    }
+
+    private func cliPath() -> String {
+        let bundled = Bundle.main.bundlePath + "/Contents/MacOS/macfans-cli"
+        if FileManager.default.isExecutableFile(atPath: bundled) { return bundled }
+        let sameDir = (Bundle.main.executablePath! as NSString).deletingLastPathComponent + "/macfans"
+        if FileManager.default.isExecutableFile(atPath: sameDir) { return sameDir }
+        return "/usr/local/bin/macfans"
+    }
+
+    private func styledInfo(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: mono])
+    }
+
+    private func pad(_ s: String, _ width: Int) -> String {
+        s.padding(toLength: width, withPad: " ", startingAt: 0)
+    }
+}
+
+// ============================================================
+// Entry point
+// ============================================================
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()
