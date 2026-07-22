@@ -148,12 +148,12 @@ struct LoginItemToggle: View {
         }
         .padding(.leading, 24)
         .padding(.trailing, 16)
-        .frame(height: 26)
+        .frame(height: 25)
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isHovered ? Color(nsColor: .selectedContentBackgroundColor) : Color.clear)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 5)
         )
         .foregroundColor(isHovered ? .white : .primary)
         .onHover { isHovered = $0 }
