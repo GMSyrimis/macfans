@@ -92,7 +92,7 @@ private func smcFloat(_ smc: SMC, _ key: String) -> Double? {
 }
 
 private func smcTemp(_ smc: SMC, _ key: String) -> Double? {
-    guard let v = smcFloat(smc, key), v > 5, v < 130 else { return nil }
+    guard let v = smcFloat(smc, key), v > 15, v < 130 else { return nil }
     return v
 }
 
@@ -131,6 +131,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var fanMax: Double = 6800
 
     private var displayRPM: Double = 0
+    private var lastGoodTemp: [String: Double] = [:]
+    private var fanLayer: CALayer?
 
     private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let monoSmall = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -187,6 +189,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         let fanLayer = CALayer()
+        self.fanLayer = fanLayer
         fanLayer.contents = tinted.cgImage(forProposedRect: nil, context: nil, hints: nil)
         fanLayer.bounds = CGRect(origin: .zero, size: fanImage.size)
         fanLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -194,10 +197,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         fanLayer.position = CGPoint(x: fanImage.size.width / 2, y: fanImage.size.height / 2)
         container.layer?.addSublayer(fanLayer)
 
+        updateFanSpin(rpm: 0)
+    }
+
+    private func updateFanSpin(rpm: Double) {
+        guard let fanLayer = fanLayer else { return }
+        if rpm < 100 {
+            fanLayer.removeAnimation(forKey: "spin")
+            return
+        }
+        let duration = 3600.0 / rpm
+        if let current = fanLayer.animation(forKey: "spin") as? CABasicAnimation,
+           abs(current.duration - duration) < 0.05 { return }
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
         spin.fromValue = 0
         spin.toValue = 2 * Double.pi
-        spin.duration = 3.0
+        spin.duration = duration
         spin.repeatCount = .infinity
         spin.isRemovedOnCompletion = false
         fanLayer.add(spin, forKey: "spin")
@@ -276,13 +291,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         for entry in tempItems {
             if let t = smcTemp(smc, entry.key) {
+                lastGoodTemp[entry.key] = t
+            }
+            if let t = lastGoodTemp[entry.key] {
                 entry.item.attributedTitle = styledInfo(
                     "\(pad(entry.label, 6)) \(String(format: "%2.0f", t))\u{00B0}C")
             }
         }
 
         // Menu bar temperature (first sensor, usually CPU)
-        if let first = tempItems.first, let t = smcTemp(smc, first.key) {
+        if let first = tempItems.first, let t = lastGoodTemp[first.key] {
             statusItem.button?.title = "\(String(format: "%.0f", t))\u{00B0}"
         }
 
@@ -298,6 +316,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         displayRPM = fanN > 0 ? totalRPM / Double(fanN) : 0
+        updateFanSpin(rpm: displayRPM)
 
         // Detect current mode from SMC state
         if let f = readFan(smc, 0) {
