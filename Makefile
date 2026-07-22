@@ -14,10 +14,13 @@ $(APP_BIN): MacFansApp.swift
 # Bundle the .app
 app: macfans $(APP_BIN)
 	rm -rf MacFans.app
-	mkdir -p MacFans.app/Contents/MacOS
+	mkdir -p MacFans.app/Contents/MacOS MacFans.app/Contents/Resources
 	cp Info.plist MacFans.app/Contents/
 	cp $(APP_BIN) MacFans.app/Contents/MacOS/MacFans
 	cp macfans    MacFans.app/Contents/MacOS/macfans-cli
+	actool Assets.xcassets --compile MacFans.app/Contents/Resources \
+		--platform macosx --minimum-deployment-target 13.0 \
+		--app-icon AppIcon --output-partial-info-plist /dev/null
 	codesign -f -s - MacFans.app
 
 install-cli: macfans
