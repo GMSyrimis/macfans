@@ -231,6 +231,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayRPM: Double = 0
     private var lastGoodTemp: [String: Double] = [:]
     private var fanLayer: CALayer?
+    private var fanContainer: NSView?
 
     private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let monoSmall = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -264,21 +265,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         button.font = monoSmall
 
-        let spacer = NSImage(size: NSSize(width: 9, height: fanImage.size.height))
+        let spacer = NSImage(size: fanImage.size)
         button.image = spacer
         button.imagePosition = .imageRight
         button.imageHugsTitle = true
 
         let container = NSView()
         container.wantsLayer = true
-        container.translatesAutoresizingMaskIntoConstraints = false
+        fanContainer = container
         button.addSubview(container)
-        NSLayoutConstraint.activate([
-            container.widthAnchor.constraint(equalToConstant: fanImage.size.width),
-            container.heightAnchor.constraint(equalToConstant: fanImage.size.height),
-            container.centerYAnchor.constraint(equalTo: button.centerYAnchor),
-            container.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -2),
-        ])
+        button.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification,
+                                               object: button, queue: .main) { [weak self] _ in
+            self?.positionFanContainer()
+        }
 
         let tinted = NSImage(size: fanImage.size, flipped: false) { rect in
             fanImage.draw(in: rect)
@@ -296,6 +296,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         container.layer?.addSublayer(fanLayer)
 
         updateFanSpin(rpm: 0)
+        positionFanContainer()
+    }
+
+    // Overlay the fan layer exactly where the cell draws its (blank) image,
+    // so the title+fan group stays centered by the cell's own layout.
+    private func positionFanContainer() {
+        guard let button = statusItem.button, let cell = button.cell else { return }
+        fanContainer?.frame = cell.imageRect(forBounds: button.bounds)
     }
 
     private func updateFanSpin(rpm: Double) {
