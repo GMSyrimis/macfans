@@ -1,7 +1,6 @@
 import AppKit
 import IOKit
 import ServiceManagement
-import SwiftUI
 
 // ============================================================
 // SMC Interface (embedded for direct reads without spawning)
@@ -119,44 +118,100 @@ private func readFanCount(_ smc: SMC) -> Int {
 // Menu Bar App
 // ============================================================
 
-class LoginItemModel: ObservableObject {
-    @Published var isEnabled: Bool = SMAppService.mainApp.status == .enabled {
-        didSet {
-            do {
-                if isEnabled { try SMAppService.mainApp.register() }
-                else { try SMAppService.mainApp.unregister() }
-            } catch {
-                isEnabled = !isEnabled
-            }
+// NSSwitch tints only when its window has key appearance; menu windows never do,
+// so it stays gray in a status-item menu. Draw the switch ourselves instead.
+class MenuSwitch: NSView {
+    var isOn: Bool { didSet { update() } }
+    private let track = CALayer()
+    private let knob = CALayer()
+
+    init(on: Bool) {
+        isOn = on
+        super.init(frame: NSRect(x: 0, y: 0, width: 26, height: 15))
+        wantsLayer = true
+        track.frame = bounds
+        track.cornerRadius = bounds.height / 2
+        knob.frame = NSRect(x: 1.5, y: 1.5, width: 12, height: 12)
+        knob.cornerRadius = 6
+        knob.shadowOpacity = 0.25
+        knob.shadowRadius = 1
+        knob.shadowOffset = CGSize(width: 0, height: -0.5)
+        layer!.addSublayer(track)
+        layer!.addSublayer(knob)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        update()
+        CATransaction.commit()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 26, height: 15) }
+
+    private func update() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            track.backgroundColor = (isOn ? NSColor.controlAccentColor
+                                          : NSColor.systemGray.withAlphaComponent(0.4)).cgColor
+            knob.backgroundColor = NSColor.white.cgColor
         }
+        knob.frame.origin.x = isOn ? bounds.width - 13.5 : 1.5
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        update()
+        CATransaction.commit()
     }
 }
 
-struct LoginItemToggle: View {
-    @ObservedObject var model: LoginItemModel
-    @State private var isHovered = false
-    var body: some View {
-        HStack {
-            Text("Start at Login")
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Toggle("", isOn: $model.isEnabled)
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.mini)
-                .tint(.green)
-                .fixedSize()
+class LoginToggleView: NSView {
+    let label = NSTextField(labelWithString: "Start at Login")
+    let toggle = MenuSwitch(on: SMAppService.mainApp.status == .enabled)
+    private var trackingArea: NSTrackingArea?
+    private var highlighted = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        label.font = .menuFont(ofSize: 0)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        toggle.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        addSubview(toggle)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 24),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            toggle.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            toggle.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: toggle.leadingAnchor, constant: -8),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        if let t = trackingArea { removeTrackingArea(t) }
+        trackingArea = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(trackingArea!)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if highlighted {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 8, yRadius: 8).fill()
+            label.textColor = .selectedMenuItemTextColor
+        } else {
+            label.textColor = .labelColor
         }
-        .padding(.leading, 24)
-        .padding(.trailing, 16)
-        .frame(height: 25)
-        .contentShape(Rectangle())
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ? Color(nsColor: .selectedContentBackgroundColor) : Color.clear)
-                .padding(.horizontal, 5)
-        )
-        .foregroundColor(isHovered ? .white : .primary)
-        .onHover { isHovered = $0 }
+    }
+
+    override func mouseEntered(with event: NSEvent) { highlighted = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { highlighted = false; needsDisplay = true }
+    override func mouseUp(with event: NSEvent) {
+        let newState = !toggle.isOn
+        do {
+            if newState { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+            toggle.isOn = newState
+        } catch {}
     }
 }
 
@@ -176,7 +231,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayRPM: Double = 0
     private var lastGoodTemp: [String: Double] = [:]
     private var fanLayer: CALayer?
-    private let loginItemModel = LoginItemModel()
 
     private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let monoSmall = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -315,10 +369,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
         let loginItem = NSMenuItem()
-        let hostingView = NSHostingView(rootView: LoginItemToggle(model: loginItemModel))
-        hostingView.frame.size = CGSize(width: 250, height: hostingView.fittingSize.height)
-        hostingView.autoresizingMask = [.width]
-        loginItem.view = hostingView
+        let loginView = LoginToggleView(frame: NSRect(x: 0, y: 0, width: 250, height: 25))
+        loginView.autoresizingMask = [.width]
+        loginItem.view = loginView
         menu.addItem(loginItem)
 
         menu.addItem(.separator())
