@@ -1,5 +1,6 @@
-PREFIX ?= /usr/local
-APP_BIN = macfans-gui
+PREFIX  ?= /usr/local
+APP_BIN  = macfans-gui
+VERSION  = $(shell /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist)
 
 all: macfans app
 
@@ -18,10 +19,16 @@ app: macfans $(APP_BIN)
 	cp Info.plist MacFans.app/Contents/
 	cp $(APP_BIN) MacFans.app/Contents/MacOS/MacFans
 	cp macfans    MacFans.app/Contents/MacOS/macfans-cli
-	actool Assets.xcassets --compile MacFans.app/Contents/Resources \
+	xcrun actool Assets.xcassets --compile MacFans.app/Contents/Resources \
 		--platform macosx --minimum-deployment-target 13.0 \
 		--app-icon AppIcon --output-partial-info-plist /dev/null
 	codesign -f -s - MacFans.app
+
+# Installer package
+pkg: app
+	pkgbuild --component MacFans.app --install-location /Applications \
+		--scripts pkg/scripts --identifier com.macfans.app.pkg --version $(VERSION) \
+		MacFans.pkg
 
 install-cli: macfans
 	install -d $(PREFIX)/bin
@@ -42,7 +49,7 @@ uninstall:
 	sudo rm -f /etc/sudoers.d/macfans
 
 clean:
-	rm -f macfans $(APP_BIN)
+	rm -f macfans $(APP_BIN) MacFans.pkg
 	rm -rf MacFans.app
 
-.PHONY: all app install install-cli uninstall clean
+.PHONY: all app pkg install install-cli uninstall clean

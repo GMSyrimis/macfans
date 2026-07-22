@@ -1,0 +1,37 @@
+name: Build and Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build installer
+        run: make pkg
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: MacFans ${{ github.ref_name }}
+          body: |
+            ## Install
+
+            1. Download **MacFans.pkg** below
+            2. Right-click the `.pkg` → **Open** (required once for unsigned apps)
+            3. Follow the installer — it places MacFans.app in /Applications and configures sudoers for password-free fan control
+
+            ## Uninstall
+
+            ```
+            pkill -x MacFans
+            rm -rf /Applications/MacFans.app
+            sudo rm -f /etc/sudoers.d/macfans
+            ```
+          files: MacFans.pkg

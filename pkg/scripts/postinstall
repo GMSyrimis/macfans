@@ -1,0 +1,30 @@
+#!/bin/bash
+set -euo pipefail
+
+REAL_USER=$(stat -f '%Su' /dev/console)
+
+if [ "$REAL_USER" = "root" ] || [ -z "$REAL_USER" ]; then
+    REAL_USER="${SUDO_USER:-}"
+fi
+
+if [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; then
+    echo "Warning: Could not determine installing user. Skipping sudoers configuration." >&2
+    echo "Run manually: see https://github.com/GMSyrimis/macfans#install" >&2
+    exit 0
+fi
+
+SUDOERS_FILE="/etc/sudoers.d/macfans"
+CLI_PATH="/Applications/MacFans.app/Contents/MacOS/macfans-cli"
+
+mkdir -p /etc/sudoers.d
+echo "$REAL_USER ALL=(root) NOPASSWD: $CLI_PATH" > "$SUDOERS_FILE"
+chmod 0440 "$SUDOERS_FILE"
+chown root:wheel "$SUDOERS_FILE"
+
+if ! visudo -cf "$SUDOERS_FILE" > /dev/null 2>&1; then
+    echo "Error: Generated sudoers file is invalid. Removing." >&2
+    rm -f "$SUDOERS_FILE"
+    exit 1
+fi
+
+exit 0
