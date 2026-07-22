@@ -26,12 +26,14 @@ install-cli: macfans
 
 install: app install-sudoers
 	cp -R MacFans.app /Applications/MacFans.app
+	open /Applications/MacFans.app
 
 install-sudoers:
 	@echo "$(shell whoami) ALL=(root) NOPASSWD: /Applications/MacFans.app/Contents/MacOS/macfans-cli" | sudo tee /etc/sudoers.d/macfans > /dev/null
 	sudo chmod 0440 /etc/sudoers.d/macfans
 
 uninstall:
+	pkill -x MacFans;
 	rm -rf /Applications/MacFans.app
 	rm -f $(PREFIX)/bin/macfans
 	sudo rm -f /etc/sudoers.d/macfans

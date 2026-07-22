@@ -1,5 +1,7 @@
 import AppKit
 import IOKit
+import ServiceManagement
+import SwiftUI
 
 // ============================================================
 // SMC Interface (embedded for direct reads without spawning)
@@ -117,6 +119,47 @@ private func readFanCount(_ smc: SMC) -> Int {
 // Menu Bar App
 // ============================================================
 
+class LoginItemModel: ObservableObject {
+    @Published var isEnabled: Bool = SMAppService.mainApp.status == .enabled {
+        didSet {
+            do {
+                if isEnabled { try SMAppService.mainApp.register() }
+                else { try SMAppService.mainApp.unregister() }
+            } catch {
+                isEnabled = !isEnabled
+            }
+        }
+    }
+}
+
+struct LoginItemToggle: View {
+    @ObservedObject var model: LoginItemModel
+    @State private var isHovered = false
+    var body: some View {
+        HStack {
+            Text("Start at Login")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Toggle("", isOn: $model.isEnabled)
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.mini)
+                .tint(.green)
+                .fixedSize()
+        }
+        .padding(.leading, 24)
+        .padding(.trailing, 16)
+        .frame(height: 26)
+        .contentShape(Rectangle())
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isHovered ? Color(nsColor: .selectedContentBackgroundColor) : Color.clear)
+                .padding(.horizontal, 10)
+        )
+        .foregroundColor(isHovered ? .white : .primary)
+        .onHover { isHovered = $0 }
+    }
+}
+
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var smc: SMC?
@@ -133,6 +176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var displayRPM: Double = 0
     private var lastGoodTemp: [String: Double] = [:]
     private var fanLayer: CALayer?
+    private let loginItemModel = LoginItemModel()
 
     private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
     private let monoSmall = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -268,6 +312,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         customItem.target = self; customItem.tag = -2
         menu.addItem(customItem)
         modeItems.append(customItem)
+
+        menu.addItem(.separator())
+        let loginItem = NSMenuItem()
+        let hostingView = NSHostingView(rootView: LoginItemToggle(model: loginItemModel))
+        hostingView.frame.size = CGSize(width: 250, height: hostingView.fittingSize.height)
+        hostingView.autoresizingMask = [.width]
+        loginItem.view = hostingView
+        menu.addItem(loginItem)
 
         menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit MacFans", action: #selector(quitApp), keyEquivalent: "q")
