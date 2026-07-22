@@ -126,7 +126,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var fanItems: [NSMenuItem] = []
     private var modeItems: [NSMenuItem] = []
     private var customItem: NSMenuItem!
-    private var currentTag = 0 // 0 = auto, >0 = rpm, -1 = max
+    private var currentTag = 0 // 0 = auto, >0 = rpm, -1 = max, -2 = custom
+    private var modeDetected = false
     private var fanMax: Double = 6800
 
     private var displayRPM: Double = 0
@@ -242,7 +243,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(.separator())
 
         // Mode selector
-        addMode(menu, "Automatic", #selector(setAuto), tag: 0, state: .on)
+        addMode(menu, "Automatic", #selector(setAuto), tag: 0)
         addMode(menu, "3000 RPM", #selector(setPreset(_:)), tag: 3000)
         addMode(menu, "4000 RPM", #selector(setPreset(_:)), tag: 4000)
         addMode(menu, "5000 RPM", #selector(setPreset(_:)), tag: 5000)
@@ -297,6 +298,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         displayRPM = fanN > 0 ? totalRPM / Double(fanN) : 0
+
+        // Detect current mode from SMC state
+        if let f = readFan(smc, 0) {
+            let detectedTag: Int
+            if !f.forced {
+                detectedTag = 0
+            } else {
+                let target = Int(f.target.rounded())
+                let presets = [3000, 4000, 5000]
+                if abs(f.target - f.maximum) < 50 {
+                    detectedTag = -1
+                } else if presets.contains(target) {
+                    detectedTag = target
+                } else {
+                    detectedTag = -2
+                    customItem.title = "Custom (\(target) RPM)"
+                }
+            }
+            if !modeDetected || detectedTag != currentTag {
+                selectMode(detectedTag)
+                modeDetected = true
+            }
+        }
     }
 
     // MARK: - Actions
@@ -359,29 +383,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func runFanCommand(_ args: [String], silent: Bool = false) {
         let cli = cliPath()
-        let escaped = cli.replacingOccurrences(of: "\\", with: "\\\\\\\\")
-                        .replacingOccurrences(of: "\"", with: "\\\\\"")
-        let argStr = args.joined(separator: " ")
-
-        let source: String
-        if silent {
-            source = "try\ndo shell script \"\\\"\(escaped)\\\" \(argStr)\" with administrator privileges\nend try"
-        } else {
-            source = "do shell script \"\\\"\(escaped)\\\" \(argStr)\" with administrator privileges"
-        }
-
-        var err: NSDictionary?
-        NSAppleScript(source: source)?.executeAndReturnError(&err)
-
-        if !silent, let err = err {
-            let msg = err[NSAppleScript.errorMessage] as? String ?? "Unknown error"
-            if msg.contains("canceled") || msg.contains("cancelled") { return }
-            NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert()
-            a.messageText = "Fan Control Error"
-            a.informativeText = msg
-            a.alertStyle = .warning
-            a.runModal()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        task.arguments = [cli] + args
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        do {
+            try task.run()
+            task.waitUntilExit()
+            if !silent && task.terminationStatus != 0 {
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                let msg = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? "Unknown error"
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let a = NSAlert()
+                    a.messageText = "Fan Control Error"
+                    a.informativeText = msg
+                    a.alertStyle = .warning
+                    a.runModal()
+                }
+            }
+        } catch {
+            if !silent {
+                DispatchQueue.main.async {
+                    NSApp.activate(ignoringOtherApps: true)
+                    let a = NSAlert()
+                    a.messageText = "Fan Control Error"
+                    a.informativeText = error.localizedDescription
+                    a.alertStyle = .warning
+                    a.runModal()
+                }
+            }
         }
     }
 

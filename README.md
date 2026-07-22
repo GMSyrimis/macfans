@@ -17,12 +17,14 @@ Requires Xcode command line tools (`xcode-select --install`).
 ## Install
 
 ```
-# Menu bar app → /Applications
+# Menu bar app → /Applications (includes sudoers rule for password-free fan control)
 make install
 
 # CLI only → /usr/local/bin
 make install-cli
 ```
+
+`make install` adds a sudoers entry so the app can change fan speeds without prompting for a password. Only the bundled `macfans-cli` binary is granted passwordless sudo.
 
 ## CLI usage
 
